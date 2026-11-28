@@ -14,6 +14,8 @@ Data access S7 is a library to connect to S7 plcs for reading and writing data.
         - [Read and Write bit data](#read-and-write-bit-data)
     - [Using ItemSpecification methods](#using-itemspecification-methods)
         - [Read and Write byte data](#write-and-read-single-data)
+- [Server (simulated PLC)](#server-simulated-plc)
+    - [Serving a connection a host accepted](#serving-a-connection-a-host-accepted)
 - [Compatibility](#compatibility)
     - [Additional TIA Settings (1200 and 1500 CPUs)](#additional-tia-settings-1200-and-1500-cpus)
         - [DB Properties](#db-properties)
@@ -186,6 +188,41 @@ await client.WriteAsync(WriteItem.Create(datablock, baseOffset, "TEST      ", Pl
 ```
 
 
+
+# Server (simulated PLC)
+
+`Dacs7Server` answers S7 clients (dacs7, or any other classic S7comm client over RFC1006) like a PLC. The data comes from providers:
+
+* `IPlcDataProvider` (required): read and write jobs. `SimulationPlcDataProvider` keeps the areas in memory, `RelayPlcDataProvider` forwards to a real PLC.
+* `IPlcBlockInfoProvider` (optional, `BlockInfoProvider`): the block functions "get block info", "list blocks" and "list blocks of type". Without one the server behaves like a PLC without blocks (block info is answered with the parameter error `0xD209`, block not found).
+* `IPlcAlarmProvider` (optional, `AlarmProvider`): the pending alarm query, alarm indications (ALARM_S, ALARM_SQ, acknowledge) pushed to the clients which registered for alarm updates, and acknowledgements of clients. `SimulationPlcAlarmProvider` keeps the alarms in memory.
+
+If the `IPlcDataProvider` also implements one of the optional interfaces, it is used for it.
+
+```cs
+var alarms = new SimulationPlcAlarmProvider();
+var server = new Dacs7Server(102, SimulationPlcDataProvider.Instance) { AlarmProvider = alarms };
+await server.ConnectAsync();          // listens on 127.0.0.1:102
+
+alarms.Raise(0x60000001, AlarmMessageType.AlarmSQ, new byte[] { 0x00, 0x2A });   // pushed to registered clients
+alarms.Clear(0x60000001);
+```
+
+## Serving a connection a host accepted
+
+A host which accepts the TCP connections itself (e.g. to serve several protocols on one port, or to decide by TSAP which simulated PLC answers) hands the connection to the server. The listener of the server does not have to be started for this. Session handling is the same as for a connection the listener accepted.
+
+```cs
+TcpClient tcp = await listener.AcceptTcpClientAsync();
+NetworkStream stream = tcp.GetStream();
+Rfc1006ConnectionRequest cr = await Rfc1006ConnectionRequest.ReadAsync(stream);   // COTP CR with the TSAPs
+if (cr.Rack == 0 && cr.Slot == 1)
+{
+    await server.ServeConnectionAsync(stream, cr);   // the server confirms the request and runs the S7 session
+}
+```
+
+`ServeConnectionAsync` takes a `Socket` or a `Stream`. Without a connection request the server reads it from the connection itself (use `Rfc1006ConnectionRequest.TryParse` on peeked bytes to look at it before), with `connectionConfirmed: true` the host already sent the connection confirm. The returned task completes when the connection is closed; the cancellation token closes it.
 
 # Compatibility
 
