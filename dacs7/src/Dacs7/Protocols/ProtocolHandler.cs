@@ -32,6 +32,7 @@ namespace Dacs7.Protocols
         private readonly ILoggerFactory _loggerFactory;
         private readonly Action<Socket> _newSocketConnected;
         private readonly IPlcDataProvider _provider;
+        private readonly IServerSessionHost _serverHost; // set for the connections a server serves
         private volatile bool _closeCalled;
         private SemaphoreSlim _concurrentJobs;
         private readonly SemaphoreSlim _connectSema = new(1);
@@ -60,8 +61,10 @@ namespace Dacs7.Protocols
                                 Action<ProtocolHandler, ConnectionState> connectionStateChanged,
                                 ILoggerFactory loggerFactory,
                                 Action<Socket> newSocketConnected = null,
-                                IPlcDataProvider provider = null)
+                                IPlcDataProvider provider = null,
+                                IServerSessionHost serverHost = null)
         {
+            _serverHost = serverHost;
             _logger = loggerFactory?.CreateLogger<ProtocolHandler>();
             _transport = transport;
             _s7Context = s7Context;
@@ -203,6 +206,16 @@ namespace Dacs7.Protocols
 
         private Task<bool> DetectAndReceive(Memory<byte> payload)
         {
+            if (IsServerSession && IsUserDataRequest(payload))
+            {
+                return ReceivedUserDataRequest(payload);
+            }
+
+            if (!IsServerSession && TryReceiveAckResponse(payload))
+            {
+                return Task.FromResult(true);
+            }
+
             if (SiemensPlcProtocolContext.TryDetectDatagramType(payload, out Type s7DatagramType))
             {
                 return S7DatagramReceived(s7DatagramType, payload);
@@ -366,6 +379,14 @@ namespace Dacs7.Protocols
 
         private async Task UpdateConnectionState(ConnectionState state)
         {
+            if (IsServerSession && state == ConnectionState.Closed && ConnectionState == ConnectionState.Closed)
+            {
+                // A served connection which ends before a communication setup (e.g. an alarm client which only
+                // sends user data) never left the state closed, report its end anyway, so the server releases it.
+                _connectionStateChanged?.Invoke(this, state);
+                return;
+            }
+
             if (ConnectionState != state)
             {
                 if ((state == ConnectionState.TransportOpened && ConnectionState != ConnectionState.PendingOpenTransport) ||
