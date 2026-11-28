@@ -235,16 +235,70 @@ namespace Dacs7.Communication
             System.Net.Sockets.Socket socket = _socket;
             string connectionInfo = _socket.RemoteEndPoint.ToString();
             _logger?.LogDebug("Socket connection receive loop started. ({0})", connectionInfo);
+            int bufferSize = _socket.ReceiveBufferSize;
+            byte[] receiveBuffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+            int buffered = 0; // received but not yet processed bytes, always at the start of the receive buffer
+            Memory<byte> span = new(receiveBuffer);
             try
             {
-                // Partial is Windows-only: Linux rejects it ("Operation not supported")
-                await RunReceiveLoopAsync(segment => socket.ReceiveAsync(segment, SocketFlags.None),
-                                          socket.ReceiveBufferSize,
-                                          connectionInfo,
-                                          () => _socket != null && _socket.Connected && _tokenSource != null && !_tokenSource.IsCancellationRequested).ConfigureAwait(false);
+                while (_socket != null && _socket.Connected && _tokenSource != null && !_tokenSource.IsCancellationRequested)
+                {
+                    try
+                    {
+                        if (buffered >= bufferSize)
+                        {
+                            _logger?.LogError("Socket receive buffer ({0}): received datagram is larger than the receive buffer size of {1}.", connectionInfo, bufferSize);
+                            return;
+                        }
+
+                        ArraySegment<byte> buffer = new(receiveBuffer, buffered, bufferSize - buffered);
+                        int received = await _socket.ReceiveAsync(buffer, SocketFlags.None).ConfigureAwait(false); // Partial is Windows-only: Linux rejects it ("Operation not supported")
+
+                        if (received == 0)
+                        {
+                            return;
+                        }
+
+                        int available = buffered + received;
+                        int processed = 0;
+                        while (processed < available)
+                        {
+                            int proc = await ProcessData(span.Slice(processed, available - processed)).ConfigureAwait(false);
+                            if (proc == 0)
+                            {
+                                break; // incomplete datagram, wait for more data
+                            }
+                            processed += proc;
+                        }
+
+                        processed = Math.Min(processed, available);
+                        buffered = available - processed;
+                        if (buffered > 0 && processed > 0)
+                        {
+                            // move the incomplete datagram to the start of the buffer, the next receive appends to it
+                            span.Slice(processed, buffered).CopyTo(span);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        buffered = 0; // the buffered data can not be processed anymore
+                        if (_socket != null && !_shutdown)
+                        {
+                            if (_logger?.IsEnabled(LogLevel.Debug) == true)
+                            {
+                                _logger?.LogError("Socket exception ({0}): {1} - Stacktrace {2}", connectionInfo, ex.Message, ex.StackTrace);
+                            }
+                            else
+                            {
+                                _logger?.LogError("Socket exception ({0}): {1}", connectionInfo, ex.Message);
+                            }
+                        }
+                    }
+                }
             }
             finally
             {
+                ArrayPool<byte>.Shared.Return(receiveBuffer);
                 _ = HandleSocketDown();
                 _logger?.LogDebug("Socket connection receive loop ended. ({0})", connectionInfo);
 
