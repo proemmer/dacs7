@@ -269,15 +269,30 @@ namespace Dacs7.Protocols.SiemensPlc.Datagrams
         /// Both the coming and the going part are always sent, because the dacs7 client reads the entries without
         /// using their length.
         /// </summary>
-        public static byte[] EncodePendingAlarms(IEnumerable<PlcAlarmState> alarms)
+        /// <param name="alarms">The pending alarms.</param>
+        /// <param name="skipped">
+        /// The number of alarms left out, because their associated value is longer than
+        /// <see cref="PlcAlarmState.MaxAssociatedValueLength"/> (the entry length is one byte) or the list would exceed
+        /// the 16 bit complete length.
+        /// </param>
+        public static byte[] EncodePendingAlarms(IEnumerable<PlcAlarmState> alarms, out int skipped)
         {
             List<byte[]> entries = new();
+            skipped = 0;
+            int total = 0;
             foreach (PlcAlarmState alarm in alarms ?? Enumerable.Empty<PlcAlarmState>())
             {
                 if (alarm == null)
                 {
                     continue;
                 }
+                int candidateLength = 12 + (2 * (8 + GetAssociatedValueSize(alarm.AssociatedValue ?? Array.Empty<byte>())));
+                if ((alarm.AssociatedValue?.Length ?? 0) > PlcAlarmState.MaxAssociatedValueLength || total + candidateLength > ushort.MaxValue - 6)
+                {
+                    skipped++;
+                    continue;
+                }
+                total += candidateLength;
                 byte[] value = alarm.AssociatedValue ?? Array.Empty<byte>();
                 int valueLength = GetAssociatedValueSize(value);
                 int entryLength = 12 + (2 * (8 + valueLength));
@@ -322,9 +337,14 @@ namespace Dacs7.Protocols.SiemensPlc.Datagrams
         /// then variable specification, length, syntax id 0x16, number of associated values, event id, event state,
         /// state, ack state going, ack state coming and the associated value.
         /// </summary>
+        /// <returns>The data, or null if the associated value is longer than <see cref="PlcAlarmState.MaxAssociatedValueLength"/>.</returns>
         public static byte[] EncodeAlarmIndication(PlcAlarmState alarm, DateTime timestamp)
         {
             byte[] value = alarm.AssociatedValue ?? Array.Empty<byte>();
+            if (value.Length > PlcAlarmState.MaxAssociatedValueLength)
+            {
+                return null;
+            }
             int valueLength = GetAssociatedValueSize(value);
             byte[] result = new byte[10 + 12 + valueLength];
             Span<byte> span = result;

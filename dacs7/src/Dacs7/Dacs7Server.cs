@@ -32,7 +32,9 @@ namespace Dacs7
         private readonly object _handlerLock = new();
         private readonly ConcurrentDictionary<ProtocolHandler, TaskCompletionSource<bool>> _sessionEnds = new();
         private ServerSocketConfiguration _serverConfig;
+        private readonly object _alarmSubscriptionLock = new();
         private IPlcAlarmProvider _alarmProvider;
+        private bool _alarmSubscribed;
         private int _streamSessionCount;
 
         internal ProtocolHandler ProtocolHandler { get; private set; }
@@ -175,24 +177,77 @@ namespace Dacs7
         /// Provides the alarms the server reports (pending alarm query, alarm indications pushed to clients which
         /// registered for alarm updates, acknowledgements). By default the <see cref="IPlcDataProvider"/> of the server,
         /// if it implements <see cref="IPlcAlarmProvider"/>. Without one there are no pending alarms.
+        /// The server handles <see cref="IPlcAlarmProvider.AlarmChanged"/> while it is in use: from
+        /// <see cref="ConnectAsync"/> or the first served connection until <see cref="DisconnectAsync"/> or <see cref="Dispose"/>.
         /// </summary>
         public IPlcAlarmProvider AlarmProvider
         {
             get => _alarmProvider;
             set
             {
-                IPlcAlarmProvider old = Interlocked.Exchange(ref _alarmProvider, value);
-                if (old == value)
+                lock (_alarmSubscriptionLock)
                 {
-                    return;
+                    IPlcAlarmProvider old = _alarmProvider;
+                    if (old == value)
+                    {
+                        return;
+                    }
+                    if (_alarmSubscribed)
+                    {
+                        if (old != null)
+                        {
+                            old.AlarmChanged -= OnAlarmChanged;
+                        }
+                        if (value != null)
+                        {
+                            value.AlarmChanged += OnAlarmChanged;
+                        }
+                    }
+                    _alarmProvider = value;
                 }
-                if (old != null)
+            }
+        }
+
+        /// <summary>
+        /// True while the server handles the alarm changes of its provider.
+        /// </summary>
+        internal bool IsAlarmProviderSubscribed
+        {
+            get
+            {
+                lock (_alarmSubscriptionLock)
                 {
-                    old.AlarmChanged -= OnAlarmChanged;
+                    return _alarmSubscribed && _alarmProvider != null;
                 }
-                if (value != null)
+            }
+        }
+
+        private void SubscribeAlarmProvider()
+        {
+            lock (_alarmSubscriptionLock)
+            {
+                if (!_alarmSubscribed)
                 {
-                    value.AlarmChanged += OnAlarmChanged;
+                    _alarmSubscribed = true;
+                    if (_alarmProvider != null)
+                    {
+                        _alarmProvider.AlarmChanged += OnAlarmChanged;
+                    }
+                }
+            }
+        }
+
+        private void UnsubscribeAlarmProvider()
+        {
+            lock (_alarmSubscriptionLock)
+            {
+                if (_alarmSubscribed)
+                {
+                    _alarmSubscribed = false;
+                    if (_alarmProvider != null)
+                    {
+                        _alarmProvider.AlarmChanged -= OnAlarmChanged;
+                    }
                 }
             }
         }
@@ -263,6 +318,7 @@ namespace Dacs7
         /// <returns></returns>
         public Task ConnectAsync()
         {
+            SubscribeAlarmProvider();
             return ProtocolHandler?.OpenAsync();
         }
 
@@ -283,6 +339,8 @@ namespace Dacs7
 
             // clients accepted while closing
             await CloseClientHandlersAsync().ConfigureAwait(false);
+
+            UnsubscribeAlarmProvider();
         }
 
         private async Task CloseClientHandlersAsync()
@@ -304,7 +362,7 @@ namespace Dacs7
         /// </summary>
         public void Dispose()
         {
-            AlarmProvider = null;
+            UnsubscribeAlarmProvider();
             ProtocolHandler?.Dispose();
 
             foreach (ProtocolHandler item in TakeAllHandlers())
@@ -406,7 +464,7 @@ namespace Dacs7
             {
                 throw new ArgumentNullException(nameof(socket));
             }
-            return RunSessionAsync(CreateSocketTransport(socket), connectionRequest, connectionConfirmed, cancellationToken);
+            return RunSessionAsync(() => CreateSocketTransport(socket), socket.Dispose, connectionRequest, connectionConfirmed, cancellationToken);
         }
 
         /// <summary>
@@ -426,30 +484,58 @@ namespace Dacs7
                 throw new ArgumentNullException(nameof(stream));
             }
             string identity = $"stream-{Interlocked.Increment(ref _streamSessionCount)}";
-            TcpTransport transport = new(new Rfc1006ProtocolContext(), new ClientSocketConfiguration { Hostname = identity }, stream, identity);
-            return RunSessionAsync(transport, connectionRequest, connectionConfirmed, cancellationToken);
+            return RunSessionAsync(() => new TcpTransport(new Rfc1006ProtocolContext(), new ClientSocketConfiguration { Hostname = identity }, stream, identity),
+                                   stream.Dispose, connectionRequest, connectionConfirmed, cancellationToken);
         }
 
-        private async Task RunSessionAsync(TcpTransport transport, Rfc1006ConnectionRequest connectionRequest, bool connectionConfirmed, CancellationToken cancellationToken)
+        private async Task RunSessionAsync(Func<TcpTransport> createTransport,
+                                           Action closeConnection,
+                                           Rfc1006ConnectionRequest connectionRequest,
+                                           bool connectionConfirmed,
+                                           CancellationToken cancellationToken)
         {
-            using (ConnectionRequestDatagram cr = connectionRequest?.CreateDatagram())
+            ProtocolHandler handler = null;
+            Task sessionEnd;
+            ConnectionRequestDatagram cr = null;
+            try
             {
+                cr = connectionRequest?.CreateDatagram();
+                TcpTransport transport = createTransport();
                 if (cr != null)
                 {
                     // before the session starts receiving, so its first answer already uses the frame size of the client
                     transport.ApplyConnectionRequest(cr);
                 }
 
-                Task sessionEnd = StartSession(transport, out ProtocolHandler handler);
+                sessionEnd = StartSession(transport, out handler);
                 if (cr != null && !connectionConfirmed)
                 {
                     await transport.ConfirmConnectionRequestAsync(cr).ConfigureAwait(false);
                 }
-
-                using (cancellationToken.Register(() => _ = CloseSessionAsync(handler)))
+            }
+            catch (Exception ex)
+            {
+                // the session could not be set up: release the connection and the session, then report the error
+                _logger?.LogWarning(ex, "Could not set up the session of a handed over connection.");
+                if (handler != null)
                 {
-                    await sessionEnd.ConfigureAwait(false);
+                    await CloseSessionAsync(handler).ConfigureAwait(false);
                 }
+                try
+                {
+                    closeConnection();
+                }
+                catch (ObjectDisposedException) { }
+                throw;
+            }
+            finally
+            {
+                cr?.Dispose();
+            }
+
+            using (cancellationToken.Register(() => _ = CloseSessionAsync(handler)))
+            {
+                await sessionEnd.ConfigureAwait(false);
             }
         }
 
@@ -478,6 +564,7 @@ namespace Dacs7
                 MaxAmQCalling = S7Context.MaxAmQCalling,
                 MaxAmQCalled = S7Context.MaxAmQCalled
             };
+            SubscribeAlarmProvider();
             TaskCompletionSource<bool> sessionEnd = new(TaskCreationOptions.RunContinuationsAsynchronously);
             handler = new(transport, s7Context, ClientConnectionStateChanged, _loggerFactory, null, _provider, this);
             _sessionEnds[handler] = sessionEnd;
@@ -554,19 +641,8 @@ namespace Dacs7
             }
             foreach (ProtocolHandler handler in handlers)
             {
-                _ = PushAlarmChangeAsync(handler, e);
-            }
-        }
-
-        private async Task PushAlarmChangeAsync(ProtocolHandler handler, PlcAlarmChangedEventArgs e)
-        {
-            try
-            {
-                await handler.PushAlarmChangeAsync(e).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                _logger?.LogWarning(ex, "Could not push an alarm change to a client.");
+                // queued synchronously, so every connection gets the changes in the order they were raised
+                _ = handler.EnqueueAlarmChange(e);
             }
         }
 

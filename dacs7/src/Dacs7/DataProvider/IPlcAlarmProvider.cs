@@ -60,6 +60,12 @@ namespace Dacs7.DataProvider
     public sealed class PlcAlarmState
     {
         /// <summary>
+        /// The longest associated value the server sends (a pending alarm entry carries it twice and has a one byte
+        /// length). An alarm with a longer value is left out of the pending alarms and not pushed, which is logged.
+        /// </summary>
+        public const int MaxAssociatedValueLength = 108;
+
+        /// <summary>
         /// The event id (message number) of the alarm, e.g. 0x60000001. Clients report it as <see cref="IPlcAlarm.MsgNumber"/>,
         /// its low word as <see cref="IPlcAlarm.Id"/>.
         /// </summary>

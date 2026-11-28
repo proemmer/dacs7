@@ -13,6 +13,9 @@ namespace Dacs7.DataProvider
     /// An in memory <see cref="IPlcAlarmProvider"/>: alarms are raised and cleared by code, the state is kept like a plc does.
     /// An <see cref="AlarmMessageType.AlarmS"/> needs no acknowledgement (both acknowledge states are set), an
     /// <see cref="AlarmMessageType.AlarmSQ"/> stays pending after it went until it was acknowledged.
+    /// <see cref="AlarmChanged"/> is raised inside the lock of the provider, so the changes reach the handlers in the
+    /// order they happened; a handler must not block and must not call back into the provider synchronously
+    /// (the handler of <see cref="Dacs7Server"/> only queues the change).
     /// </summary>
     public class SimulationPlcAlarmProvider : IPlcAlarmProvider
     {
@@ -49,8 +52,8 @@ namespace Dacs7.DataProvider
                 };
                 _alarms[eventId] = alarm;
                 snapshot = alarm.Clone();
+                OnAlarmChanged(new PlcAlarmChangedEventArgs(PlcAlarmChange.Coming, snapshot, ts));
             }
-            OnAlarmChanged(new PlcAlarmChangedEventArgs(PlcAlarmChange.Coming, snapshot, ts));
             return snapshot;
         }
 
@@ -78,8 +81,8 @@ namespace Dacs7.DataProvider
                 }
                 RemoveIfDone(alarm);
                 snapshot = alarm.Clone();
+                OnAlarmChanged(new PlcAlarmChangedEventArgs(PlcAlarmChange.Going, snapshot, ts));
             }
-            OnAlarmChanged(new PlcAlarmChangedEventArgs(PlcAlarmChange.Going, snapshot, ts));
             return true;
         }
 
@@ -107,8 +110,8 @@ namespace Dacs7.DataProvider
                 }
                 RemoveIfDone(alarm);
                 snapshot = alarm.Clone();
+                OnAlarmChanged(new PlcAlarmChangedEventArgs(PlcAlarmChange.Acknowledged, snapshot, ts));
             }
-            OnAlarmChanged(new PlcAlarmChangedEventArgs(PlcAlarmChange.Acknowledged, snapshot, ts));
             return Task.FromResult(true);
         }
 

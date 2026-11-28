@@ -41,10 +41,39 @@ namespace Dacs7.Protocols
         private const ushort _errorResource = (ushort)ErrorParameter.PlcResourceError; // 0x011B
         private const int _userDataRequestMinimumSize = 10 + 8 + 4;
 
+        private const ushort _errorProtocol = (ushort)ErrorParameter.ProtocolError; // 0x011C
+        private const int _maxConcurrentUserDataRequests = 4;
+        private const int _maxStoredFragments = 16;
+        private static readonly TimeSpan _fragmentLifetime = TimeSpan.FromSeconds(60);
+
         private readonly SemaphoreSlim _serverSendLock = new(1);
-        private readonly ConcurrentDictionary<byte, (ReadOnlyMemory<byte> Data, int EntryOffset)> _serverFragments = new();
+        private readonly SemaphoreSlim _userDataRequestSlots = new(_maxConcurrentUserDataRequests);
+        private readonly ConcurrentDictionary<byte, ServerFragment> _serverFragments = new();
+        private readonly object _pushLock = new();
+        private Task _pushChain = Task.CompletedTask;
         private int _serverSequenceNumber;
         private volatile bool _alarmUpdatesRegistered;
+
+        /// <summary>
+        /// The rest of an answer which did not fit into one pdu, fetched by follow-up requests.
+        /// </summary>
+        private sealed class ServerFragment
+        {
+            public ServerFragment(byte typeAndGroup, byte subFunction, ReadOnlyMemory<byte> data, int entryOffset)
+            {
+                Group = (byte)(typeAndGroup & 0x0F);
+                SubFunction = subFunction;
+                Data = data;
+                EntryOffset = entryOffset;
+                Created = DateTime.UtcNow;
+            }
+
+            public byte Group { get; }
+            public byte SubFunction { get; }
+            public ReadOnlyMemory<byte> Data { get; }
+            public int EntryOffset { get; }
+            public DateTime Created { get; }
+        }
 
         /// <summary>
         /// True if the client of this server session registered for alarm updates.
@@ -62,28 +91,67 @@ namespace Dacs7.Protocols
                    (span[15] >> 4) == (byte)UserDataFunctionType.Request;
         }
 
-        private Task<bool> ReceivedUserDataRequest(Memory<byte> buffer)
+        private async Task<bool> ReceivedUserDataRequest(Memory<byte> buffer)
         {
-            S7UserDataDatagram request;
+            S7UserDataDatagram request = null;
             try
             {
                 S7HeaderDatagram header = S7HeaderDatagram.TranslateFromMemory(buffer);
-                if (header.GetMemorySize() > buffer.Length || header.ParamLength < 8 || header.DataLength < 4)
+                if (header.GetMemorySize() <= buffer.Length && header.ParamLength >= 8 && header.DataLength >= 4 &&
+                    buffer.Span[13] + 4 <= header.ParamLength)
                 {
-                    _logger?.LogWarning("Received an incomplete user data request {reference}.", header.ProtocolDataUnitReference);
-                    return Task.FromResult(true);
+                    request = S7UserDataDatagram.TranslateFromMemory(buffer);
                 }
-                request = S7UserDataDatagram.TranslateFromMemory(buffer);
             }
             catch (Exception ex)
             {
                 _logger?.LogWarning(ex, "Could not decode a user data request.");
-                return Task.FromResult(true);
+                request = null;
             }
 
-            // the receive buffer is fully converted, so do not block the receive loop
-            _ = Task.Run(() => HandleUserDataRequestAsync(request));
-            return Task.FromResult(true);
+            if (request == null)
+            {
+                // answer like a plc answers a frame it can not read, so the client does not wait for a timeout
+                S7UserDataDatagram malformed = BuildMalformedRequestStub(buffer);
+                _logger?.LogWarning("Received a malformed user data request {reference}.", malformed.Header.ProtocolDataUnitReference);
+                _ = SendUserDataErrorAsync(malformed, _errorNotImplemented);
+                return true;
+            }
+
+            // At most a few requests of one connection are handled at the same time; waiting here holds the receive
+            // loop (back pressure). The receive buffer is fully converted, so the handling runs on its own task.
+            await _userDataRequestSlots.WaitAsync().ConfigureAwait(false);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await HandleUserDataRequestAsync(request).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _userDataRequestSlots.Release();
+                }
+            });
+            return true;
+        }
+
+        /// <summary>
+        /// The parts of a malformed request an error answer needs (pdu reference, function group, subfunction).
+        /// </summary>
+        private static S7UserDataDatagram BuildMalformedRequestStub(Memory<byte> buffer)
+        {
+            Span<byte> span = buffer.Span;
+            S7UserDataDatagram stub = new()
+            {
+                Parameter = new S7UserDataParameter
+                {
+                    TypeAndGroup = span.Length > 15 ? span[15] : (byte)0,
+                    SubFunction = span.Length > 16 ? span[16] : (byte)0
+                },
+                Data = new S7UserData()
+            };
+            stub.Header.ProtocolDataUnitReference = span.Length >= 6 ? (ushort)((span[4] << 8) | span[5]) : (ushort)0;
+            return stub;
         }
 
         private async Task HandleUserDataRequestAsync(S7UserDataDatagram request)
@@ -91,9 +159,21 @@ namespace Dacs7.Protocols
             try
             {
                 byte sequenceNumber = request.Parameter.SequenceNumber;
-                if (sequenceNumber != 0 && _serverFragments.TryRemove(sequenceNumber, out (ReadOnlyMemory<byte> Data, int EntryOffset) remaining))
+                if (sequenceNumber != 0)
                 {
-                    await SendFragmentedResponseAsync(request, remaining.Data, sequenceNumber, remaining.EntryOffset).ConfigureAwait(false);
+                    // a follow-up request fetches the rest of an earlier answer of the same function
+                    if (_serverFragments.TryGetValue(sequenceNumber, out ServerFragment fragment) &&
+                        fragment.Group == (request.Parameter.TypeAndGroup & 0x0F) &&
+                        fragment.SubFunction == request.Parameter.SubFunction &&
+                        _serverFragments.TryRemove(sequenceNumber, out fragment))
+                    {
+                        await SendFragmentedResponseAsync(request, fragment.Data, sequenceNumber, fragment.EntryOffset).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        _logger?.LogWarning("Received a follow-up request {reference} with the unknown sequence number {sequence}.", request.Header.ProtocolDataUnitReference, sequenceNumber);
+                        await SendUserDataErrorAsync(request, _errorProtocol).ConfigureAwait(false);
+                    }
                     return;
                 }
 
@@ -187,7 +267,12 @@ namespace Dacs7.Protocols
                 case UserDataSubFunctionCpu.AlarmInit: // pending alarm query (0x13)
                     {
                         IEnumerable<PlcAlarmState> alarms = provider != null ? await provider.GetPendingAlarmsAsync().ConfigureAwait(false) : null;
-                        await SendFragmentedResponseAsync(request, S7ServerUserData.EncodePendingAlarms(alarms), 0, 6).ConfigureAwait(false);
+                        byte[] data = S7ServerUserData.EncodePendingAlarms(alarms, out int skipped);
+                        if (skipped > 0)
+                        {
+                            _logger?.LogWarning("{count} pending alarms were left out of the answer, because their associated value is longer than {max} bytes or the list exceeds 64 KB.", skipped, PlcAlarmState.MaxAssociatedValueLength);
+                        }
+                        await SendFragmentedResponseAsync(request, data, 0, 6).ConfigureAwait(false);
                         return;
                     }
                 case UserDataSubFunctionCpu.Msgs: // message service: register / unregister alarm updates (0x02)
@@ -196,9 +281,18 @@ namespace Dacs7.Protocols
                         byte subscribedEvents = data.Length > 0 ? data[0] : (byte)0;
                         byte alarmType = data.Length > 10 ? data[10] : (byte)0;
                         // alarm types: 0x09 ALARM_S initiate, 0x08 ALARM_S abort (odd values initiate)
-                        _alarmUpdatesRegistered = (alarmType & 0x01) != 0;
-                        _logger?.LogDebug("Alarm updates {state} for the server session (alarm type 0x{type:X2}).", _alarmUpdatesRegistered ? "registered" : "unregistered", alarmType);
+                        bool register = (alarmType & 0x01) != 0;
+                        if (!register)
+                        {
+                            _alarmUpdatesRegistered = false; // no further pushes, also not before the answer
+                        }
                         await SendUserDataResponseAsync(request, S7ServerUserData.EncodeMessageServiceResponse(subscribedEvents, alarmType)).ConfigureAwait(false);
+                        if (register)
+                        {
+                            // only after the answer, so the first indication never overtakes it
+                            _alarmUpdatesRegistered = true;
+                        }
+                        _logger?.LogDebug("Alarm updates {state} for the server session (alarm type 0x{type:X2}).", register ? "registered" : "unregistered", alarmType);
                         return;
                     }
                 case UserDataSubFunctionCpu.AlarmAck1: // acknowledge (0x0b)
@@ -221,29 +315,59 @@ namespace Dacs7.Protocols
         }
 
         /// <summary>
-        /// Pushes an alarm change to the client, if it registered for alarm updates.
+        /// Queues an alarm change for the client, if it registered for alarm updates. The changes of one connection
+        /// are sent one after the other in the order they were queued.
         /// </summary>
-        internal async Task<bool> PushAlarmChangeAsync(PlcAlarmChangedEventArgs change)
+        internal Task EnqueueAlarmChange(PlcAlarmChangedEventArgs change)
         {
-            if (!_alarmUpdatesRegistered || _closeCalled || !IsTransportConnected)
+            if (!_alarmUpdatesRegistered || _closeCalled)
             {
-                return false;
+                return Task.CompletedTask;
             }
+            lock (_pushLock)
+            {
+                _pushChain = _pushChain.ContinueWith(_ => PushAlarmChangeAsync(change),
+                                                     CancellationToken.None,
+                                                     TaskContinuationOptions.None,
+                                                     TaskScheduler.Default).Unwrap();
+                return _pushChain;
+            }
+        }
 
-            byte subFunction;
-            byte[] data;
-            if (change.Change == PlcAlarmChange.Acknowledged)
+        private async Task PushAlarmChangeAsync(PlcAlarmChangedEventArgs change)
+        {
+            try
             {
-                subFunction = (byte)UserDataSubFunctionCpu.AlarmAck2; // 0x0c ALARM ack indication
-                data = S7ServerUserData.EncodeAckIndication(change.Alarm, change.Timestamp);
-            }
-            else
-            {
-                subFunction = change.Alarm.Type == AlarmMessageType.AlarmSQ ? (byte)UserDataSubFunctionCpu.AlarmSQInd : (byte)UserDataSubFunctionCpu.AlarmInd;
-                data = S7ServerUserData.EncodeAlarmIndication(change.Alarm, change.Timestamp);
-            }
+                if (!_alarmUpdatesRegistered || _closeCalled || !IsTransportConnected)
+                {
+                    return;
+                }
 
-            return await SendServerDatagramAsync(S7ServerUserData.BuildCpuPush(subFunction, data)).ConfigureAwait(false);
+                byte subFunction;
+                byte[] data;
+                if (change.Change == PlcAlarmChange.Acknowledged)
+                {
+                    subFunction = (byte)UserDataSubFunctionCpu.AlarmAck2; // 0x0c ALARM ack indication
+                    data = S7ServerUserData.EncodeAckIndication(change.Alarm, change.Timestamp);
+                }
+                else
+                {
+                    subFunction = change.Alarm.Type == AlarmMessageType.AlarmSQ ? (byte)UserDataSubFunctionCpu.AlarmSQInd : (byte)UserDataSubFunctionCpu.AlarmInd;
+                    data = S7ServerUserData.EncodeAlarmIndication(change.Alarm, change.Timestamp);
+                }
+
+                S7UserDataDatagram push = data == null ? null : S7ServerUserData.BuildCpuPush(subFunction, data);
+                if (push == null || push.Header.GetMemorySize() > _s7Context.PduSize)
+                {
+                    _logger?.LogWarning("The alarm change of event {eventId:X8} was not pushed, its associated value is longer than {max} bytes or the indication exceeds the pdu size.", change.Alarm.EventId, PlcAlarmState.MaxAssociatedValueLength);
+                    return;
+                }
+                await SendServerDatagramAsync(push).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(ex, "Could not push an alarm change to a client.");
+            }
         }
 
         #endregion
@@ -288,9 +412,38 @@ namespace Dacs7.Protocols
                 sequenceNumber = NextServerSequenceNumber();
             }
             int partLength = GetPartLength(data.Span, max, entryOffset);
-            _serverFragments[sequenceNumber] = (data.Slice(partLength), entryOffset < 0 ? -1 : 0);
+            StoreFragment(sequenceNumber, new ServerFragment(request.Parameter.TypeAndGroup, request.Parameter.SubFunction, data.Slice(partLength), entryOffset < 0 ? -1 : 0));
             return await SendServerDatagramAsync(S7ServerUserData.BuildResponse(request, data.Slice(0, partLength).ToArray(), sequenceNumber: sequenceNumber, moreFollows: true)).ConfigureAwait(false);
         }
+
+        /// <summary>
+        /// Keeps the rest of an answer; parts a client did not fetch are dropped after a while or when too many are kept.
+        /// </summary>
+        private void StoreFragment(byte sequenceNumber, ServerFragment fragment)
+        {
+            DateTime now = DateTime.UtcNow;
+            foreach (KeyValuePair<byte, ServerFragment> item in _serverFragments)
+            {
+                if (now - item.Value.Created > _fragmentLifetime)
+                {
+                    _serverFragments.TryRemove(item.Key, out _);
+                }
+            }
+            while (_serverFragments.Count >= _maxStoredFragments)
+            {
+                KeyValuePair<byte, ServerFragment> oldest = _serverFragments.OrderBy(f => f.Value.Created).FirstOrDefault();
+                if (!_serverFragments.TryRemove(oldest.Key, out _))
+                {
+                    break;
+                }
+            }
+            _serverFragments[sequenceNumber] = fragment;
+        }
+
+        /// <summary>
+        /// The number of answer parts which wait for a follow-up request.
+        /// </summary>
+        internal int StoredFragmentCount => _serverFragments.Count;
 
         private static int GetPartLength(ReadOnlySpan<byte> data, int max, int entryOffset)
         {
@@ -328,17 +481,25 @@ namespace Dacs7.Protocols
             {
                 using (IMemoryOwner<byte> sendData = _transport.Build(dg.Memory.Slice(0, memoryLength), out int sendLength))
                 {
-                    // pushed indications and answers are sent from different tasks, so serialize them
-                    await _serverSendLock.WaitAsync().ConfigureAwait(false);
-                    try
-                    {
-                        return await _transport.Connection.SendAsync(sendData.Memory.Slice(0, sendLength)).ConfigureAwait(false) == SocketError.Success;
-                    }
-                    finally
-                    {
-                        _serverSendLock.Release();
-                    }
+                    return await SendSerializedAsync(sendData.Memory.Slice(0, sendLength)).ConfigureAwait(false) == SocketError.Success;
                 }
+            }
+        }
+
+        /// <summary>
+        /// Every send of a server session goes through here: answers (setup, read, write, user data) and pushed
+        /// indications are sent from different tasks, and the frames of two of them must not interleave.
+        /// </summary>
+        private async Task<SocketError> SendSerializedAsync(Memory<byte> data)
+        {
+            await _serverSendLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                return await _transport.Connection.SendAsync(data).ConfigureAwait(false);
+            }
+            finally
+            {
+                _serverSendLock.Release();
             }
         }
 
