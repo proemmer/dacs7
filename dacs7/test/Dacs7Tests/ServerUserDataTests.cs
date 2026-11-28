@@ -30,7 +30,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task ServerAnswersBlockInfo()
         {
-            const int port = 5401;
+            int port = GetFreePort();
             TestBlockProvider blocks = new();
             blocks.Add(PlcBlockType.Db, 7, info =>
             {
@@ -75,7 +75,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task UnknownBlockIsAnsweredLikeAPlc()
         {
-            const int port = 5402;
+            int port = GetFreePort();
             byte[] answer = null;
             await WithServerAndClientAsync(port, s => s.BlockInfoProvider = new TestBlockProvider(), async (server, client) =>
             {
@@ -86,11 +86,12 @@ namespace Dacs7.Tests
             });
 
             // the error code itself, read raw
-            Dacs7Server raw = new(port + 14, new SimulationPlcDataProvider());
+            int rawPort = GetFreePort();
+            Dacs7Server raw = new(rawPort, new SimulationPlcDataProvider());
             await raw.ConnectAsync();
             try
             {
-                using TcpClient tcp = await RawConnectAsync(port + 14);
+                using TcpClient tcp = await RawConnectAsync(rawPort);
                 NetworkStream stream = tcp.GetStream();
                 await SendS7Async(stream, BuildUserDataRequest(0x43, 0x03, 0x0010, new byte[] { 0x30, 0x41, 0x30, 0x30, 0x30, 0x30, 0x31, 0x41 }));
                 answer = await ReceiveS7Async(stream);
@@ -108,7 +109,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task ServerAnswersBlockCountAndListIncludingFollowUps()
         {
-            const int port = 5403;
+            int port = GetFreePort();
             TestBlockProvider blocks = new();
             for (int i = 1; i <= 300; i++)
             {
@@ -140,7 +141,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task ServerWithoutBlockProviderHasNoBlocks()
         {
-            const int port = 5404;
+            int port = GetFreePort();
             await WithServerAndClientAsync(port, s => { }, async (server, client) =>
             {
                 IPlcBlocksCount counts = await client.ReadBlocksCountAsync();
@@ -157,7 +158,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task ServerAnswersPendingAlarms()
         {
-            const int port = 5405;
+            int port = GetFreePort();
             SimulationPlcAlarmProvider alarms = new();
             DateTime coming = new(2026, 3, 4, 5, 6, 7, 120);
             alarms.Raise(0x60000001, AlarmMessageType.AlarmS, new byte[] { 0x12, 0x34 }, coming);
@@ -195,7 +196,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task ManyPendingAlarmsAreFetchedWithFollowUps()
         {
-            const int port = 5406;
+            int port = GetFreePort();
             SimulationPlcAlarmProvider alarms = new();
             for (uint i = 1; i <= 60; i++)
             {
@@ -213,7 +214,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task ServerWithoutAlarmProviderHasNoPendingAlarms()
         {
-            const int port = 5407;
+            int port = GetFreePort();
             await WithServerAndClientAsync(port, s => { }, async (server, client) =>
             {
                 Assert.Empty(await client.ReadPendingAlarmsAsync());
@@ -223,7 +224,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task SubscribedClientReceivesAlarmIndications()
         {
-            const int port = 5408;
+            int port = GetFreePort();
             SimulationPlcAlarmProvider alarms = new();
             await WithServerAndClientAsync(port, s => s.AlarmProvider = alarms, async (server, client) =>
             {
@@ -254,7 +255,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task AcknowledgeReachesProviderAndSubscribers()
         {
-            const int port = 5409;
+            int port = GetFreePort();
             SimulationPlcAlarmProvider alarms = new();
             await WithServerAndClientAsync(port, s => s.AlarmProvider = alarms, async (server, client) =>
             {
@@ -284,7 +285,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task UnsubscribedClientReceivesNoIndications()
         {
-            const int port = 5410;
+            int port = GetFreePort();
             SimulationPlcAlarmProvider alarms = new();
             await WithServerAndClientAsync(port, s => s.AlarmProvider = alarms, async (server, client) =>
             {
@@ -307,7 +308,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task RawAlarmClientWithoutSetupCommunicationIsServed()
         {
-            const int port = 5411;
+            int port = GetFreePort();
             SimulationPlcAlarmProvider alarms = new();
             DateTime coming = new(2026, 11, 28, 8, 9, 10, 0);
             alarms.Raise(0x60000041, AlarmMessageType.AlarmS, new byte[] { 0x01, 0x02 }, coming);
@@ -376,7 +377,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task HostHandsOverStreamAfterReadingTheConnectionRequest()
         {
-            const int port = 5412;
+            int port = GetFreePort();
             SimulationPlcDataProvider data = new();
             data.Register(PlcArea.DB, 10, 1);
             Dacs7Server server = new(port, data) { BlockInfoProvider = new TestBlockProvider().Add(PlcBlockType.Db, 1, i => i.Name = "DB1") };
@@ -422,7 +423,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task HostHandsOverSocketWithUnreadConnectionRequestAndCancelsIt()
         {
-            const int port = 5413;
+            int port = GetFreePort();
             SimulationPlcDataProvider data = new();
             data.Register(PlcArea.DB, 10, 1);
             Dacs7Server server = new(port, data);
@@ -467,7 +468,7 @@ namespace Dacs7.Tests
         [Fact]
         public async Task HostWhichConfirmedTheConnectionItselfHandsOverTheStream()
         {
-            const int port = 5414;
+            int port = GetFreePort();
             SimulationPlcAlarmProvider alarms = new();
             alarms.Raise(0x60000050);
             Dacs7Server server = new(port, new SimulationPlcDataProvider()) { AlarmProvider = alarms };
@@ -522,7 +523,214 @@ namespace Dacs7.Tests
 
         #endregion
 
+        #region robustness
+
+        [Fact]
+        public async Task PushedIndicationsDoNotInterleaveWithReadResponses()
+        {
+            int port = GetFreePort();
+            SimulationPlcAlarmProvider alarms = new();
+            SimulationPlcDataProvider data = new();
+            byte[] content = Enumerable.Range(0, 800).Select(i => (byte)i).ToArray();
+            data.Register(PlcArea.DB, 800, content, 1);
+            Dacs7Server server = new(port, data) { AlarmProvider = alarms };
+            await server.ConnectAsync();
+            Dacs7Client client = new($"{Localhost}:{port},0,1", PlcConnectionType.Pg, 5000);
+            try
+            {
+                await client.ConnectAsync();
+                using AlarmSubscription subscription = client.CreateAlarmSubscription();
+                using CancellationTokenSource cts = new(_wait);
+                Task<AlarmUpdateResult> first = subscription.ReceiveAlarmUpdatesAsync(cts.Token);
+                await WaitUntilAsync(() => server.AlarmRegisteredConnectionCount == 1);
+
+                const int count = 50;
+                Task raise = Task.Run(() =>
+                {
+                    for (uint i = 1; i <= count; i++)
+                    {
+                        alarms.Raise(0x60000000 + i, AlarmMessageType.AlarmS, new byte[] { 0x00, (byte)i });
+                    }
+                });
+                Task reads = Task.Run(async () =>
+                {
+                    for (int i = 0; i < count; i++)
+                    {
+                        byte[] read = (byte[])(await client.ReadAsync("DB1.0,b,800")).Single().Value;
+                        Assert.Equal(content, read);
+                    }
+                });
+
+                List<uint> received = new() { Assert.Single((await first).Alarms).MsgNumber };
+                while (received.Count < count)
+                {
+                    received.AddRange((await subscription.ReceiveAlarmUpdatesAsync(cts.Token)).Alarms.Select(a => a.MsgNumber));
+                }
+                await raise;
+                await reads;
+                Assert.Equal(Enumerable.Range(1, count).Select(i => (uint)(0x60000000 + i)), received); // complete and in order
+            }
+            finally
+            {
+                await client.DisconnectAsync();
+                await server.DisconnectAsync();
+            }
+        }
+
+        [Fact]
+        public async Task QuickChangesOfAnAlarmArriveInOrder()
+        {
+            int port = GetFreePort();
+            SimulationPlcAlarmProvider alarms = new();
+            await WithServerAndClientAsync(port, s => s.AlarmProvider = alarms, async (server, client) =>
+            {
+                using AlarmSubscription subscription = client.CreateAlarmSubscription();
+                using CancellationTokenSource cts = new(_wait);
+                Task<AlarmUpdateResult> first = subscription.ReceiveAlarmUpdatesAsync(cts.Token);
+                await WaitUntilAsync(() => server.AlarmRegisteredConnectionCount == 1);
+
+                for (uint i = 1; i <= 20; i++)
+                {
+                    alarms.Raise(0x60000100 + i);
+                    alarms.Clear(0x60000100 + i);
+                }
+
+                List<IPlcAlarm> received = new((await first).Alarms);
+                while (received.Count < 40)
+                {
+                    received.AddRange((await subscription.ReceiveAlarmUpdatesAsync(cts.Token)).Alarms);
+                }
+                for (int i = 0; i < 20; i++)
+                {
+                    Assert.Equal((uint)(0x60000101 + i), received[2 * i].MsgNumber);
+                    Assert.True(received[2 * i].IsComing);
+                    Assert.Equal((uint)(0x60000101 + i), received[(2 * i) + 1].MsgNumber);
+                    Assert.True(received[(2 * i) + 1].IsGoing);
+                }
+            });
+        }
+
+        [Fact]
+        public async Task OversizedAssociatedValueIsLeftOut()
+        {
+            int port = GetFreePort();
+            SimulationPlcAlarmProvider alarms = new();
+            alarms.Raise(0x60000201, AlarmMessageType.AlarmS, new byte[PlcAlarmState.MaxAssociatedValueLength + 1]);
+            alarms.Raise(0x60000202, AlarmMessageType.AlarmS, new byte[PlcAlarmState.MaxAssociatedValueLength]);
+            await WithServerAndClientAsync(port, s => s.AlarmProvider = alarms, async (server, client) =>
+            {
+                IPlcAlarm pending = Assert.Single(await client.ReadPendingAlarmsAsync());
+                Assert.Equal((uint)0x60000202, pending.MsgNumber);
+                Assert.Equal(PlcAlarmState.MaxAssociatedValueLength, pending.Coming.AssotiatedValues.Length);
+
+                using AlarmSubscription subscription = client.CreateAlarmSubscription();
+                using CancellationTokenSource cts = new(_wait);
+                Task<AlarmUpdateResult> receive = subscription.ReceiveAlarmUpdatesAsync(cts.Token);
+                await WaitUntilAsync(() => server.AlarmRegisteredConnectionCount == 1);
+                alarms.Raise(0x60000203, AlarmMessageType.AlarmS, new byte[500]); // not pushed
+                alarms.Raise(0x60000204, AlarmMessageType.AlarmS, new byte[] { 0x01, 0x02 });
+                Assert.Equal((uint)0x60000204, Assert.Single((await receive).Alarms).MsgNumber);
+            });
+        }
+
+        [Fact]
+        public async Task MalformedAndUnknownFollowUpRequestsAreAnswered()
+        {
+            int port = GetFreePort();
+            Dacs7Server server = new(port, new SimulationPlcDataProvider()) { AlarmProvider = new SimulationPlcAlarmProvider() };
+            await server.ConnectAsync();
+            try
+            {
+                using TcpClient tcp = await RawConnectAsync(port);
+                NetworkStream stream = tcp.GetStream();
+
+                // the header claims 100 bytes of data, the frame carries 4
+                byte[] malformed = BuildUserDataRequest(0x44, 0x13, 0x0021, Array.Empty<byte>());
+                malformed[9] = 100;
+                await SendS7Async(stream, malformed);
+                byte[] answer = await ReceiveS7Async(stream);
+                Assert.Equal(0x0021, BinaryPrimitives.ReadUInt16BigEndian(answer.AsSpan(4)));
+                Assert.Equal(0x8104, BinaryPrimitives.ReadUInt16BigEndian(answer.AsSpan(20)));
+
+                // a follow-up with a sequence number the server never handed out
+                byte[] followUp = BuildUserDataRequest(0x44, 0x13, 0x0022, Array.Empty<byte>());
+                followUp[17] = 0x55;
+                await SendS7Async(stream, followUp);
+                answer = await ReceiveS7Async(stream);
+                Assert.Equal(0x0022, BinaryPrimitives.ReadUInt16BigEndian(answer.AsSpan(4)));
+                Assert.Equal(0x011C, BinaryPrimitives.ReadUInt16BigEndian(answer.AsSpan(20)));
+
+                // the connection still works
+                await SendS7Async(stream, BuildUserDataRequest(0x44, 0x13, 0x0023, new byte[] { 0x00, 0x01, 0x12, 0x08, 0x1a, 0x00, 0x01, 0x34, 0x00, 0x00, 0x00, 0x04 }));
+                answer = await ReceiveS7Async(stream);
+                Assert.Equal(0x0023, BinaryPrimitives.ReadUInt16BigEndian(answer.AsSpan(4)));
+                Assert.Equal(0, BinaryPrimitives.ReadUInt16BigEndian(answer.AsSpan(20)));
+                Assert.Equal(1, server.ConnectionCount);
+            }
+            finally
+            {
+                await server.DisconnectAsync();
+            }
+        }
+
+        [Fact]
+        public async Task AlarmProviderIsReleasedOnDisconnect()
+        {
+            int port = GetFreePort();
+            CountingAlarmProvider alarms = new();
+            Dacs7Server server = new(port, new SimulationPlcDataProvider()) { AlarmProvider = alarms };
+            Assert.Equal(0, alarms.HandlerCount); // not in use yet
+
+            await server.ConnectAsync();
+            Assert.Equal(1, alarms.HandlerCount);
+            await server.DisconnectAsync();
+            Assert.Equal(0, alarms.HandlerCount);
+
+            await server.ConnectAsync(); // started again
+            Assert.Equal(1, alarms.HandlerCount);
+            SimulationPlcAlarmProvider other = new();
+            server.AlarmProvider = other; // moves the subscription
+            Assert.Equal(0, alarms.HandlerCount);
+            Assert.True(server.IsAlarmProviderSubscribed);
+            await server.DisconnectAsync();
+            Assert.False(server.IsAlarmProviderSubscribed);
+        }
+
+        private sealed class CountingAlarmProvider : IPlcAlarmProvider
+        {
+            private EventHandler<PlcAlarmChangedEventArgs> _handlers;
+
+            public int HandlerCount => _handlers?.GetInvocationList().Length ?? 0;
+
+            public event EventHandler<PlcAlarmChangedEventArgs> AlarmChanged
+            {
+                add => _handlers += value;
+                remove => _handlers -= value;
+            }
+
+            public Task<IEnumerable<PlcAlarmState>> GetPendingAlarmsAsync()
+            {
+                return Task.FromResult(Enumerable.Empty<PlcAlarmState>());
+            }
+
+            public Task<bool> AcknowledgeAsync(uint eventId, bool acknowledgeComing, bool acknowledgeGoing)
+            {
+                return Task.FromResult(false);
+            }
+        }
+
+        #endregion
+
         #region helpers
+
+        private static int GetFreePort()
+        {
+            TcpListener listener = new(IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            listener.Stop();
+            return port;
+        }
 
         private static async Task WithServerAndClientAsync(int port, Action<Dacs7Server> configure, Func<Dacs7Server, Dacs7Client, Task> test, ushort pduSize = 960)
         {
