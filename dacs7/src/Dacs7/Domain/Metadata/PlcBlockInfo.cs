@@ -8,34 +8,34 @@ namespace Dacs7.Metadata
 
     public class PlcBlockInfo : IPlcBlockInfo
     {
-        public PlcBlockAttributes BlockFlags { get; internal set; }
-        public PlcBlockLanguage BlockLanguage { get; internal set; }
-        public PlcSubBlockType SubBlockType { get; internal set; }
-        public ushort BlockNumber { get; internal set; }
-        public uint LengthLoadMemory { get; internal set; }
-        public uint BlockSecurity { get; internal set; }
+        public PlcBlockAttributes BlockFlags { get; set; }
+        public PlcBlockLanguage BlockLanguage { get; set; }
+        public PlcSubBlockType SubBlockType { get; set; }
+        public ushort BlockNumber { get; set; }
+        public uint LengthLoadMemory { get; set; }
+        public uint BlockSecurity { get; set; }
 
-        public DateTime LastCodeChange { get; internal set; }
-        public DateTime LastInterfaceChange { get; internal set; }
-
-
-        public ushort SSBLength { get; internal set; }
-        public ushort ADDLength { get; internal set; }
-
-        public ushort LocalDataSize { get; internal set; }
-        public ushort CodeSize { get; internal set; }
+        public DateTime LastCodeChange { get; set; }
+        public DateTime LastInterfaceChange { get; set; }
 
 
-        public string Author { get; internal set; }
-        public string Family { get; internal set; }
-        public string Name { get; internal set; }
+        public ushort SSBLength { get; set; }
+        public ushort ADDLength { get; set; }
+
+        public ushort LocalDataSize { get; set; }
+        public ushort CodeSize { get; set; }
 
 
-        public int VersionHeaderMajor { get; internal set; }
-        public int VersionHeaderMinor { get; internal set; }
+        public string Author { get; set; }
+        public string Family { get; set; }
+        public string Name { get; set; }
 
 
-        public ushort Checksum { get; internal set; }
+        public int VersionHeaderMajor { get; set; }
+        public int VersionHeaderMinor { get; set; }
+
+
+        public ushort Checksum { get; set; }
 
 
         public static string GetLanguage(byte b)

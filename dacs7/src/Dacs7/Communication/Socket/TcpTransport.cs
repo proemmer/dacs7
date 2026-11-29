@@ -17,12 +17,30 @@ namespace Dacs7.Communication.Socket
     {
         private readonly Rfc1006ProtocolContext _context;
         private readonly System.Net.Sockets.Socket _socket;
+        private readonly System.IO.Stream _stream;
+        private readonly string _streamIdentity;
         private readonly bool _isServer;
+
+        /// <summary>
+        /// True if the transport runs on a connection which was accepted (by the server or by a host),
+        /// so it neither connects nor reconnects itself.
+        /// </summary>
+        private bool IsAcceptedConnection => _socket != null || _stream != null;
 
         public TcpTransport(Rfc1006ProtocolContext context, ClientSocketConfiguration config, System.Net.Sockets.Socket usedSocket = null) : base(context, config)
         {
             _context = context;
             _socket = usedSocket;
+        }
+
+        /// <summary>
+        /// A transport on an already connected stream (the server side of a connection a host accepted).
+        /// </summary>
+        public TcpTransport(Rfc1006ProtocolContext context, ClientSocketConfiguration config, System.IO.Stream usedStream, string identity) : base(context, config)
+        {
+            _context = context;
+            _stream = usedStream;
+            _streamIdentity = identity;
         }
         public TcpTransport(Rfc1006ProtocolContext context, ServerSocketConfiguration config) : base(context, config)
         {
@@ -32,6 +50,19 @@ namespace Dacs7.Communication.Socket
 
         public sealed override void ConfigureClient(ILoggerFactory loggerFactory)
         {
+            if (_stream != null)
+            {
+                StreamConnection streamConnection = new(Configuration as ClientSocketConfiguration, loggerFactory, _streamIdentity)
+                {
+                    OnRawDataReceived = OnTcpSocketRawDataReceived,
+                    OnConnectionStateChanged = OnTcpSocketConnectionStateChanged
+                };
+                // assign the connection before receiving starts, because the answer to a received request is sent using it
+                Connection = streamConnection;
+                _ = streamConnection.UseStreamAsync(_stream);
+                return;
+            }
+
             ClientSocket clientSocket = new(Configuration as ClientSocketConfiguration, loggerFactory)
             {
                 OnRawDataReceived = OnTcpSocketRawDataReceived,
@@ -117,7 +148,7 @@ namespace Dacs7.Communication.Socket
             DataTransferDatagram.ClearFrameBuffer(_context.FrameBuffer);
 
             ConnectionState? state = OnGetConnectionState?.Invoke();
-            if (state == ConnectionState.Closed && connected && _socket == null)
+            if (state == ConnectionState.Closed && connected && !IsAcceptedConnection)
             {
                 if (_isServer)
                 {
@@ -130,8 +161,9 @@ namespace Dacs7.Communication.Socket
                 return SendTcpConnectionRequest();
             }
 
-            if (state != ConnectionState.Closed && !connected)
+            if ((state != ConnectionState.Closed || IsAcceptedConnection) && !connected)
             {
+                // an accepted connection reports its end also if it never left the state closed
                 return OnUpdateConnectionState?.Invoke(ConnectionState.Closed); // close in any case
             }
 
@@ -171,6 +203,26 @@ namespace Dacs7.Communication.Socket
             }
 
             return processed;
+        }
+
+        /// <summary>
+        /// Takes over a connection request a host received before it handed the connection over:
+        /// the frame size is taken from it. Call this before the connection is used.
+        /// </summary>
+        internal void ApplyConnectionRequest(ConnectionRequestDatagram cr)
+        {
+            if (cr.SizeTpduReceiving.Length > 0)
+            {
+                _context.UpdateFrameSize(cr);
+            }
+        }
+
+        /// <summary>
+        /// Confirms a connection request a host received (and did not confirm) before it handed the connection over.
+        /// </summary>
+        internal Task ConfirmConnectionRequestAsync(ConnectionRequestDatagram cr)
+        {
+            return SendTcpConnectionConfirmed(cr);
         }
 
         private async Task SendTcpConnectionConfirmed(ConnectionRequestDatagram cr)

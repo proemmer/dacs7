@@ -78,7 +78,7 @@ namespace Dacs7.Protocols
             {
                 using (System.Buffers.IMemoryOwner<byte> sendData = _transport.Build(dgmem.Memory.Slice(0, commemLength), out int sendLength))
                 {
-                    SocketError result = await _transport.Connection.SendAsync(sendData.Memory.Slice(0, sendLength)).ConfigureAwait(false);
+                    SocketError result = await SendSerializedAsync(sendData.Memory.Slice(0, sendLength)).ConfigureAwait(false);
                     if (result == SocketError.Success)
                     {
                         // ok 
