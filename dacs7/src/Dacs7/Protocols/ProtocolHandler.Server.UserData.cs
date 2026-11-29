@@ -277,9 +277,7 @@ namespace Dacs7.Protocols
                     }
                 case UserDataSubFunctionCpu.Msgs: // message service: register / unregister alarm updates (0x02)
                     {
-                        Span<byte> data = request.Data.Data.Span;
-                        byte subscribedEvents = data.Length > 0 ? data[0] : (byte)0;
-                        byte alarmType = data.Length > 10 ? data[10] : (byte)0;
+                        (byte subscribedEvents, byte alarmType) = ReadMessageServiceRequest(request.Data.Data);
                         // alarm types: 0x09 ALARM_S initiate, 0x08 ALARM_S abort (odd values initiate)
                         bool register = (alarmType & 0x01) != 0;
                         if (!register)
@@ -445,6 +443,23 @@ namespace Dacs7.Protocols
         /// </summary>
         internal int StoredFragmentCount => _serverFragments.Count;
 
+        private static (byte SubscribedEvents, byte AlarmType) ReadMessageServiceRequest(Memory<byte> payload)
+        {
+            Span<byte> data = payload.Span;
+            return (data.Length > 0 ? data[0] : (byte)0, data.Length > 10 ? data[10] : (byte)0);
+        }
+
+        private static List<bool> ReadAckResults(Memory<byte> payload)
+        {
+            Span<byte> span = payload.Span;
+            List<bool> results = new();
+            for (int i = 2; i < span.Length; i++)
+            {
+                results.Add(span[i] == (byte)ItemResponseRetValue.Success);
+            }
+            return results;
+        }
+
         private static int GetPartLength(ReadOnlySpan<byte> data, int max, int entryOffset)
         {
             if (entryOffset < 0)
@@ -572,13 +587,7 @@ namespace Dacs7.Protocols
                 {
                     throw new Dacs7ParameterException(response.Parameter.ParamErrorCode);
                 }
-                Span<byte> span = response.Data.Data.Span;
-                List<bool> results = new();
-                for (int i = 2; i < span.Length; i++)
-                {
-                    results.Add(span[i] == (byte)ItemResponseRetValue.Success);
-                }
-                return results;
+                return ReadAckResults(response.Data.Data);
             }
             finally
             {
