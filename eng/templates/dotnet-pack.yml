@@ -7,8 +7,13 @@ parameters:
 steps:
 
 # publish packages
-- script: dotnet pack ${{ parameters.solution }} --configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)\packages --include-symbols ${{ if ne(parameters.versionSuffix, '') }}--version-suffix ${{ parameters.versionSuffix }}
-  displayName: 'dotnet pack ${{ parameters.solution }} --configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)\packages --include-symbols ${{ if ne(parameters.versionSuffix, '') }}--version-suffix ${{ parameters.versionSuffix }}'
+# the suffix is only passed when there is one: an empty value would take the solution as its argument
+- ${{ if ne(parameters.versionSuffix, '') }}:
+  - script: dotnet pack ${{ parameters.solution }} --configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)\packages --include-symbols --version-suffix ${{ parameters.versionSuffix }}
+    displayName: 'dotnet pack (suffix ${{ parameters.versionSuffix }})'
+- ${{ if eq(parameters.versionSuffix, '') }}:
+  - script: dotnet pack ${{ parameters.solution }} --configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)\packages --include-symbols
+    displayName: 'dotnet pack (release, no suffix)'
 
 
 - task: NuGetCommand@2
