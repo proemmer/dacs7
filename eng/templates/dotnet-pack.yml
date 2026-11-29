@@ -7,8 +7,8 @@ parameters:
 steps:
 
 # publish packages
-- script: dotnet pack --configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)\packages --include-symbols  --version-suffix ${{ parameters.versionSuffix }}  ${{ parameters.solution }}
-  displayName: 'dotnet pack --configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)\packages --include-symbols  --version-suffix ${{ parameters.versionSuffix }} ${{ parameters.solution }}'
+- script: dotnet pack ${{ parameters.solution }} --configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)\packages --include-symbols ${{ if ne(parameters.versionSuffix, '') }}--version-suffix ${{ parameters.versionSuffix }}
+  displayName: 'dotnet pack ${{ parameters.solution }} --configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)\packages --include-symbols ${{ if ne(parameters.versionSuffix, '') }}--version-suffix ${{ parameters.versionSuffix }}'
 
 
 - task: NuGetCommand@2
