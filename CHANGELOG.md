@@ -1,5 +1,11 @@
 ﻿# Changelog
 
+## Unreleased
+
+### Build only
+
+- CI builds from master are prereleases again: `<prefix>-<build>` (for example `2.3.3-1234`), no longer the plain release version. `Dacs7.csproj` sets `VersionPrefix` instead of `Version`, so `--version-suffix` takes effect. A release bumps `VersionPrefix`.
+
 ## 2.3.3
 
 ### Server (`Dacs7Server`)
