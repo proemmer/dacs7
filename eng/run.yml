@@ -70,10 +70,13 @@ steps:
       feed: '${{ parameters.nugetChannelName }}'
       solution: '${{ parameters.solution }}'
 
-# if this comes from a release branch, create a CI build on the public feed
+# if this comes from a release branch, publish the release on the public feed and, with the same files,
+# on the dev feed; a version which is already on a feed fails the run
 - ${{ if startsWith(variables['Build.SourceBranch'], 'refs/heads/releases/') }}:
   - template: templates/dotnet-pack.yml
-    parameters: 
+    parameters:
       versionSuffix: ''
       feed: 'public'
+      additionalFeed: '${{ parameters.nugetChannelName }}'
+      allowPackageConflicts: false
       solution: '${{ parameters.solution }}'
