@@ -1,9 +1,12 @@
 ﻿# Changelog
 
-## Unreleased
+## 2.3.4
+
+The library code is unchanged compared with the 2.3.3 on nuget.org. The new number exists because an earlier, different build (2026-10-05, without the user data functions of the server) was published as 2.3.3 on a development feed. Use 2.3.4 instead of 2.3.3.
 
 ### Build only
 
+- A release goes to the `public` and the `dev` feed with the same package files, keeps them as the artifact `packages` of the run, and fails when one of the feeds already holds the version.
 - CI builds from master are prereleases again: `<prefix>-<build>` (for example `2.3.3-1234`), no longer the plain release version. `Dacs7.csproj` sets `VersionPrefix` instead of `Version`, so `--version-suffix` takes effect. A release bumps `VersionPrefix`.
 
 ## 2.3.3

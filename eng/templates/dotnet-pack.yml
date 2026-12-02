@@ -2,6 +2,8 @@
 parameters:
   versionSuffix: ''
   feed: 'dev'
+  additionalFeed: ''
+  allowPackageConflicts: true
   solution: ''
 
 steps:
@@ -16,6 +18,13 @@ steps:
     displayName: 'dotnet pack (release, no suffix)'
 
 
+# exactly the files which are pushed, to push them to another place (nuget.org) without packing again
+- task: PublishBuildArtifacts@1
+  displayName: keep the packages as artifact
+  inputs:
+    PathtoPublish: '$(Build.ArtifactStagingDirectory)\packages'
+    ArtifactName: 'packages'
+
 - task: NuGetCommand@2
   displayName: push packages to ${{ parameters.feed }}
   inputs:
@@ -24,5 +33,18 @@ steps:
     packagesToPush: '$(Build.ArtifactStagingDirectory)/packages/**/*.nupkg;!$(Build.ArtifactStagingDirectory)/packages/**/*.symbols.nupkg'
     nuGetFeedType: 'internal'
     publishVstsFeed: '${{ parameters.feed }}'
-    allowPackageConflicts: true
+    allowPackageConflicts: ${{ parameters.allowPackageConflicts }}
     versioningScheme: 'off'
+
+# the same files go to the second feed: packing again would give one version two different packages
+- ${{ if ne(parameters.additionalFeed, '') }}:
+  - task: NuGetCommand@2
+    displayName: push the same packages to ${{ parameters.additionalFeed }}
+    inputs:
+      command: 'push'
+      feedsToUse: 'select'
+      packagesToPush: '$(Build.ArtifactStagingDirectory)/packages/**/*.nupkg;!$(Build.ArtifactStagingDirectory)/packages/**/*.symbols.nupkg'
+      nuGetFeedType: 'internal'
+      publishVstsFeed: '${{ parameters.additionalFeed }}'
+      allowPackageConflicts: ${{ parameters.allowPackageConflicts }}
+      versioningScheme: 'off'
